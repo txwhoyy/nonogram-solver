@@ -19,7 +19,9 @@ wall, and it is fully deterministic: two executions write byte-identical answers
    queues (only lines touching a changed cell are re-solved) until no line
    changes anything. Line solving alone cannot finish these puzzles, so:
 3. **Probing.** When propagation stalls, single cells are tried both ways on a
-   scratch copy; a value that contradicts is ruled out for real.
+   scratch copy; a value that contradicts is ruled out for real, and probing
+   repeats to a fixed point. Each trial re-solves only the lines its cascade
+   touches, so probing stays affordable even on 70×70 grids.
 4. **Backtracking search (MRV).** The solver branches on the row or column with
    the fewest consistent placements, trying each of its placements in turn
    (falling back to a single-cell branch when a line has very many placements),

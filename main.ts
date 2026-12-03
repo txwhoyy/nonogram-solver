@@ -1,8 +1,11 @@
 // Nonogram solver: exact line solving by dynamic programming, iterated to a fixed
-// point, then deterministic probing and depth-first search over whole-line
-// placements (MRV: the line with the fewest consistent placements branches
-// first). Fully deterministic: no clock, no environment, no randomness. Work is budgeted by
-// counted nodes / DP work, never by wall time, so two runs write identical bytes.
+// point, then deterministic probing (repeated to a fixed point) and depth-first
+// search over whole-line placements (MRV: the line with the fewest consistent
+// placements branches first). Propagation re-solves only lines touching a
+// changed cell, so a probe trial or a branch costs the cascade it causes,
+// not a full re-solve. Fully deterministic: no clock, no environment, no
+// randomness. Work is budgeted by counted nodes / DP work, never by wall time,
+// so two runs write identical bytes.
 //
 // Usage: node main.ts  (reads /input/<id>/puzzle.txt, writes /output/<id>/solution.txt)
 // Local practice run: MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
@@ -14,19 +17,21 @@ const FILLED = 1;
 const EMPTY = 2;
 
 const PLACEMENT_CAP = 1000000000;
-const NODE_CAP_GLOBAL = 80000;
+const NODE_CAP_GLOBAL = 500000;
+const WORK_CAP_GLOBAL = 350000000;
 const MAX_DEPTH = 200;
 
 let nodesUsed = 0;
 let nodesThisPuzzle = 0;
-let nodeCapPuzzle = 4000;
+let nodeCapPuzzle = 20000;
 let workUsed = 0;
 let workThisPuzzle = 0;
-let workCapPuzzle = 20000000;
+let workCapPuzzle = 100000000;
 
 function budgetLeft(): boolean {
   return (
     nodesUsed < NODE_CAP_GLOBAL &&
+    workUsed < WORK_CAP_GLOBAL &&
     nodesThisPuzzle < nodeCapPuzzle &&
     workThisPuzzle < workCapPuzzle
   );
@@ -155,17 +160,36 @@ function solveLine(clue: number[], known: Int8Array): LineResult {
       }
     }
   }
+  // A cell can be empty in some completion in two ways: as a skipped cell
+  // (state (p, b) reachable and the rest placeable from p + 1), or as the
+  // separator cell right after a placed block. The second case is easy to
+  // miss: after a block ends at p - 1 the state is (p + 1, b + 1), never
+  // (p, b), so the skip check alone would wrongly force such cells filled.
+  const emptyOk = new Uint8Array(n);
+  for (let b = 0; b <= k; b++) {
+    for (let p = 0; p < n; p++) {
+      if ((reach[b] as Uint8Array)[p] && canEmpty[p] && (feas[b] as Uint8Array)[p + 1]) {
+        emptyOk[p] = 1;
+      }
+    }
+  }
+  for (let b = 0; b < k - 1; b++) {
+    for (let s = 0; s < n; s++) {
+      if (
+        (reach[b] as Uint8Array)[s] &&
+        blockOk(s, b) &&
+        (feas[b + 1] as Uint8Array)[nextPos(s, b)]
+      ) {
+        emptyOk[s + (clue[b] as number)] = 1;
+      }
+    }
+  }
+
   let run = 0;
   for (let p = 0; p < n; p++) {
     run += diff[p] as number;
     const filledPossible = run > 0;
-    let emptyPossible = false;
-    for (let b = 0; b <= k; b++) {
-      if ((reach[b] as Uint8Array)[p] && canEmpty[p] && (feas[b] as Uint8Array)[p + 1]) {
-        emptyPossible = true;
-        break;
-      }
-    }
+    const emptyPossible = emptyOk[p] === 1;
     if (filledPossible && !emptyPossible) forced[p] = FILLED;
     else if (emptyPossible && !filledPossible) forced[p] = EMPTY;
     else if (!filledPossible && !emptyPossible)
@@ -179,6 +203,12 @@ function solveLine(clue: number[], known: Int8Array): LineResult {
 // Propagation over the whole grid (dirty-line queues)
 // ---------------------------------------------------------------------------
 
+function range(n: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) out.push(i);
+  return out;
+}
+
 type PropStatus = 'solved' | 'stuck' | 'contradiction';
 
 function propagate(
@@ -187,18 +217,28 @@ function propagate(
   h: number,
   rowClues: number[][],
   colClues: number[][],
+  // Lines to (re-)solve first. Null means all lines (initial full pass).
+  // Callers that changed only a few cells pass just the lines touching them:
+  // a probe trial or a branch then costs the cascade it causes, not a full
+  // re-solve of every line, which is what makes probing affordable.
+  dirtyRows: number[] | null = null,
+  dirtyCols: number[] | null = null,
 ): PropStatus {
   const rowQ: number[] = [];
   const colQ: number[] = [];
   const rowInQ = new Uint8Array(h);
   const colInQ = new Uint8Array(w);
-  for (let r = 0; r < h; r++) {
-    rowQ.push(r);
-    rowInQ[r] = 1;
+  for (const r of dirtyRows ?? range(h)) {
+    if (!rowInQ[r]) {
+      rowQ.push(r);
+      rowInQ[r] = 1;
+    }
   }
-  for (let c = 0; c < w; c++) {
-    colQ.push(c);
-    colInQ[c] = 1;
+  for (const c of dirtyCols ?? range(w)) {
+    if (!colInQ[c]) {
+      colQ.push(c);
+      colInQ[c] = 1;
+    }
   }
   const rowCells = new Int8Array(w);
   const colCells = new Int8Array(h);
@@ -321,7 +361,7 @@ function enumeratePlacements(
 // cost stays deterministic and small.
 // ---------------------------------------------------------------------------
 
-const PROBE_MAX_CELLS = 200;
+const PROBE_MAX_CELLS = 1200;
 
 function probeRoot(
   grid: Int8Array,
@@ -337,16 +377,18 @@ function probeRoot(
     probed++;
     nodesUsed++;
     nodesThisPuzzle++;
+    const r = Math.floor(idx / w);
+    const c = idx % w;
     const t1 = grid.slice();
     t1[idx] = FILLED;
-    const s1 = propagate(t1, w, h, rowClues, colClues);
+    const s1 = propagate(t1, w, h, rowClues, colClues, [r], [c]);
     if (s1 === 'solved') {
       grid.set(t1);
       return 'solved';
     }
     if (s1 === 'contradiction') {
       grid[idx] = EMPTY;
-      const s = propagate(grid, w, h, rowClues, colClues);
+      const s = propagate(grid, w, h, rowClues, colClues, [r], [c]);
       if (s === 'solved') return 'solved';
       if (s === 'contradiction') return 'contradiction';
       continue;
@@ -356,14 +398,14 @@ function probeRoot(
     nodesThisPuzzle++;
     const t2 = grid.slice();
     t2[idx] = EMPTY;
-    const s2 = propagate(t2, w, h, rowClues, colClues);
+    const s2 = propagate(t2, w, h, rowClues, colClues, [r], [c]);
     if (s2 === 'solved') {
       grid.set(t2);
       return 'solved';
     }
     if (s2 === 'contradiction') {
       grid[idx] = FILLED;
-      const s = propagate(grid, w, h, rowClues, colClues);
+      const s = propagate(grid, w, h, rowClues, colClues, [r], [c]);
       if (s === 'solved') return 'solved';
       if (s === 'contradiction') return 'contradiction';
       continue;
@@ -477,11 +519,15 @@ function search(
   rowClues: number[][],
   colClues: number[][],
   depth: number,
+  dirtyRows: number[],
+  dirtyCols: number[],
 ): boolean {
   if (!budgetLeft()) return false;
   nodesUsed++;
   nodesThisPuzzle++;
-  const st = propagate(grid, w, h, rowClues, colClues);
+  // The grid is already at a fixed point except for the lines the caller
+  // changed, so propagate only those (empty lists at the root: already fixed).
+  const st = propagate(grid, w, h, rowClues, colClues, dirtyRows, dirtyCols);
   if (st === 'contradiction') return false;
   if (st === 'solved') return true;
   if (depth >= MAX_DEPTH) return false;
@@ -489,22 +535,35 @@ function search(
   const branch = pickBranch(grid, w, h, rowClues, colClues);
   if (branch === null) return false;
   if (branch.mode === 'placements') {
+    // Lines that change: the branch line itself, plus every perpendicular
+    // line through a cell of it that was still unknown (those cells change).
+    const dRows: number[] = [];
+    const dCols: number[] = [];
+    if (branch.isRow) {
+      dRows.push(branch.index);
+      for (let c = 0; c < w; c++) if (grid[branch.index * w + c] === UNKNOWN) dCols.push(c);
+    } else {
+      dCols.push(branch.index);
+      for (let r = 0; r < h; r++) if (grid[r * w + branch.index] === UNKNOWN) dRows.push(r);
+    }
     for (const p of branch.placements) {
       if (!budgetLeft()) return false;
       const g = grid.slice();
       applyPlacement(g, branch, p, w);
-      if (search(g, w, h, rowClues, colClues, depth + 1)) {
+      if (search(g, w, h, rowClues, colClues, depth + 1, dRows, dCols)) {
         grid.set(g);
         return true;
       }
     }
     return false;
   }
+  const br = Math.floor(branch.index / w);
+  const bc = branch.index % w;
   for (const v of [FILLED, EMPTY]) {
     if (!budgetLeft()) return false;
     const g = grid.slice();
     g[branch.index] = v;
-    if (search(g, w, h, rowClues, colClues, depth + 1)) {
+    if (search(g, w, h, rowClues, colClues, depth + 1, [br], [bc])) {
       grid.set(g);
       return true;
     }
@@ -516,11 +575,17 @@ function search(
 // Per-puzzle driver and main loop
 // ---------------------------------------------------------------------------
 
+function countUnknown(grid: Int8Array): number {
+  let n = 0;
+  for (const v of grid) if (v === UNKNOWN) n++;
+  return n;
+}
+
 function solvePuzzle(puzzle: Puzzle): Int8Array {
   const { w, h, rowClues, colClues } = puzzle;
   const cells = w * h;
-  nodeCapPuzzle = cells <= 900 ? 4000 : cells <= 2500 ? 8000 : 20000;
-  workCapPuzzle = cells <= 900 ? 20000000 : cells <= 2500 ? 40000000 : 80000000;
+  nodeCapPuzzle = cells <= 900 ? 20000 : cells <= 2500 ? 60000 : 200000;
+  workCapPuzzle = cells <= 900 ? 50000000 : cells <= 2500 ? 100000000 : 150000000;
   nodesThisPuzzle = 0;
   workThisPuzzle = 0;
   const grid = new Int8Array(cells);
@@ -529,14 +594,20 @@ function solvePuzzle(puzzle: Puzzle): Int8Array {
   const st = propagate(grid, w, h, rowClues, colClues);
   if (st === 'solved') return grid;
   if (st === 'contradiction') return grid;
-  // Probe single cells before paying for full backtracking: probing often
-  // settles cells propagation alone cannot, which shrinks the search tree.
+  // Probe single cells before paying for full backtracking, and repeat to a
+  // fixed point: probing often settles cells propagation alone cannot, which
+  // shrinks the search tree. Stop when a pass fixes nothing new.
   if (budgetLeft()) {
-    const ps = probeRoot(grid, w, h, rowClues, colClues);
-    if (ps === 'solved') return grid;
-    if (ps === 'contradiction') return grid;
+    for (let pass = 0; pass < 10; pass++) {
+      const before = countUnknown(grid);
+      const ps = probeRoot(grid, w, h, rowClues, colClues);
+      if (ps === 'solved') return grid;
+      if (ps === 'contradiction') return grid;
+      if (countUnknown(grid) === before) break;
+      if (!budgetLeft()) break;
+    }
   }
-  if (budgetLeft()) search(grid, w, h, rowClues, colClues, 0);
+  if (budgetLeft()) search(grid, w, h, rowClues, colClues, 0, [], []);
   return grid;
 }
 
